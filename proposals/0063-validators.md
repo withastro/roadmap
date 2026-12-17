@@ -374,11 +374,38 @@ The implementation pull request covers these tests:
 
 # Adoption strategy
 
-This proposal ships in an Astro 7.x minor release without an experimental flag. Existing Zod schemas continue to work. You can switch validators one collection or JSON action at a time.
+## Experimental release
 
-An experimental flag in `astro.config.mjs` cannot change package exports such as `astro/content/fields` or the TypeScript declarations that Astro ships for `defineCollection()` and `defineAction()`. If only the runtime checked the flag, TypeScript would accept a Valibot schema that Astro rejects when it loads the action. Keeping the types and runtime behavior in sync would require separate experimental entry points and declarations for applications and integrations.
+In Astro 7.7, `experimental.standardSchema` defaults to `false`. To try validators other than Zod 4 in build-time and live collections, loaders, or JSON actions, enable the flag in `astro.config.mjs`:
 
-The deprecated APIs remain available in Astro 7.x. Astro removes them in **Astro 8**. A codemod can handle common migrations:
+```js
+import { defineConfig } from 'astro/config';
+
+export default defineConfig({
+  experimental: { standardSchema: true },
+});
+```
+
+Importing `astro/content/fields` also requires the flag, even with Zod 4. To use the [examples](#example) during the experiment, alias the experimental exports:
+
+```ts
+import {
+  experimental_image as image,
+  experimental_reference as reference,
+} from 'astro/content/fields';
+```
+
+Astro checks the flag at runtime. With the flag off, Astro throws `StandardSchemaNotEnabled` if you import `astro/content/fields` or use another Standard Schema validator.
+
+The TypeScript declarations are the same with either setting. For compatibility with integrations, `BaseSchema` remains a Zod 4 type. The second type parameter of `Loader` lets you specify the validator type and defaults to Zod 4.
+
+Existing Zod 4 schemas work with either setting. Form action `input` still accepts only Zod 4. To use another validator, omit `input` and [parse `FormData` in the handler](#form-actions).
+
+## Stable release and migration
+
+When the feature stabilizes, Astro removes the flag and the `experimental_` prefix from both helpers. You can switch validators one collection or JSON action at a time.
+
+The deprecations proposed in this RFC begin with the stable release. The affected APIs remain available until **Astro 8**. A codemod can handle common migrations:
 
 - **Images.** Pass the schema directly to `defineCollection()` instead of using the `({ image }) => ...` callback. Import `image` from `astro/content/fields` and replace `image()` with `z.string().transform((src) => image(src))`.
 - **References.** `reference(collection)` from `astro:content` still returns a Zod schema and reports invalid lookups alongside other validation issues. Move the import to `astro/content/fields`. For string IDs, replace `reference('authors')` with `z.string().transform((id) => reference('authors', id))`.
