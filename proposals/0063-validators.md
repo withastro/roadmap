@@ -8,7 +8,7 @@
 
 # Summary
 
-Decouple Astro's public APIs from Zod. Content collection schemas and action inputs accept any [Standard Schema](https://standardschema.dev) validator. Astro replaces the Zod-only helpers (`image()`, `reference()`, and form `input`) with validator-agnostic equivalents.
+Content collection schemas and JSON action inputs accept any [Standard Schema](https://standardschema.dev) validator. You can call `image()` and `reference()` in schema transforms and parse `FormData` in form action handlers.
 
 # Example
 
@@ -38,11 +38,12 @@ export const collections = { blog };
 + import { defineCollection } from 'astro:content';
 + import { image, reference } from 'astro/content/fields';
   import { glob } from 'astro/loaders';
-  import { z } from 'zod';
+  import { z } from 'astro/zod';
 
   const blog = defineCollection({
     loader: glob({ pattern: '**/*.md', base: './src/blog' }),
-    schema: z.object({
+-   schema: ({ image }) => z.object({
++   schema: z.object({
       title: z.string(),
 -     cover: image(),
 +     cover: z.string().transform((src) => image(src)),
@@ -51,6 +52,7 @@ export const collections = { blog };
     }),
   });
 ```
+
 Actions accept any Standard Schema validator for JSON payloads. For example:
 
 ```ts
@@ -68,12 +70,13 @@ export const server = {
 };
 ```
 
-Form actions parse their own `FormData` with the validator of their choice:
+For form actions, omit `input` to receive `FormData` in the handler. This example uses the optional [`@standard-community/standard-form` package](#form-actions) to convert and validate the fields:
 
 ```diff
+- import { defineAction } from 'astro:actions';
 + import { parseFormData } from '@standard-community/standard-form';
-  import { ActionInputError, defineAction } from 'astro:actions';
-  import { z } from 'zod';
++ import { ActionInputError, defineAction } from 'astro:actions';
+  import { z } from 'astro/zod';
 
   const schema = z.object({ comment: z.string() });
 
@@ -98,12 +101,12 @@ Form actions parse their own `FormData` with the validator of their choice:
 
 Astro has used Zod for a long time, both internally and in its public APIs. This RFC changes only the public APIs.
 
-Work on Astro 6 exposed the cost of that coupling. Astro ships a copy of Zod through `astro/zod`, so each Zod major becomes an Astro major. Users cannot upgrade Zod independently, and Astro cannot upgrade Zod without risking a breaking change. Users who prefer Valibot or ArkType, or already use one elsewhere in their stack, must install and bundle a second validator just for their content config.
+Work on Astro 6 exposed the cost of that coupling. Astro ships a copy of Zod through `astro/zod`, so each Zod major becomes an Astro major. Users cannot upgrade Zod independently, and Astro cannot upgrade Zod without risking a breaking change. Users who already use Valibot or ArkType elsewhere in their stack need a second validator for their content collections.
 
 [Standard Schema](https://standardschema.dev) addresses this problem, and the ecosystem has converged on it. Adopting it is not a drop-in change because Astro's public APIs do more than validate:
 
 - `astro/zod` re-exports Astro's own copy of Zod.
-- Astro moves `image()` to `astro/content/fields` and keeps the deprecated `reference()` schema helper in `astro:content`.
+- `image()` and `reference()` return Zod schemas that other validators cannot use.
 - Form actions coerce `FormData` into an object by walking the Zod schema. This requires introspection that the spec does not describe.
 - `astro sync` writes each collection's entry type by resolving the Zod schema it found.
 
@@ -119,7 +122,7 @@ The work is not limited to calling `~standard.validate` instead of `safeParse`. 
 
 - Replace Zod as Astro's internal validator. Astro continues to parse its own config, manifests, and loader returns with Zod. Users do not see this internal use.
 - Remove the deprecated APIs in this RFC. The changes ship in a minor release, and the removals are scheduled for Astro 8.
-- Ship a first-party `FormData` parser. Astro defers that to a community package (see [Form actions](#form-actions)).
+- Ship a first-party `FormData` parser. Users choose how to parse fields in [form actions](#form-actions).
 - Support validators that do not implement Standard Schema.
 
 # Detailed Design
@@ -149,55 +152,30 @@ type CollectionConfig<S extends BaseSchema> = {
 
 A schema that does not implement Standard Schema is rejected with `InvalidCollectionSchemaError`. This avoids a failure deep in the content layer. Astro formats validation issues from every vendor as the existing bulleted schema-error list. It also resolves the YAML line for the first issue from its path, so the error points to the relevant line in the entry.
 
-The same applies to loaders: `Loader['schema']` and `Loader['createSchema']` are typed as `StandardSchemaV1` instead of `z.$ZodType`.
+Loaders can also provide a `StandardSchemaV1` validator, either directly in `schema` or in the result of `createSchema()`.
 
 ### From schema factories to plain functions
 
-`image()` and `reference()` were Zod-specific because they returned Zod schemas. `image()` returned a Zod string with a transform, and `reference()` returned a Zod schema that parsed an ID into a reference object. Users could include these schemas in their own schemas only when both schemas used the same library.
+Standard Schema defines how to validate data with a schema, but it does not define how to construct one. Instead of building Zod schemas, `image()` and `reference()` take values and return results synchronously. You can call them in any validator that supports synchronous transforms.
 
-Standard Schema does not address schema construction. It describes how to validate *with* a schema, but it does not define a portable schema constructor. Astro therefore stops building schemas for these helpers. `image()` becomes a synchronous function that returns an Astro field marker. `reference()` becomes a synchronous function that returns the normalized reference value. Users call both through their validator's transform mechanism:
+Import `image()` and `reference()` from `astro/content/fields` in `src/content.config.ts`. Astro should export future field helpers from the same entry point.
 
-```ts
-cover: z.string().transform((src) => image(src)),
-```
-
-The same pattern works with Valibot and ArkType:
-
-```ts
-cover: v.pipe(v.string(), v.transform((src) => image(src))),
-```
-
-Astro resolves the image marker after validation. The validators do not need asynchronous transforms, so `image()` works with validators that provide a synchronous transform mechanism, including Zod, Valibot, and ArkType. `reference()` returns a normalized reference value without checking whether the referenced entry exists. Astro checks references against the content store after all loaders finish.
-
-Image metadata is not available to the validator because Astro resolves image markers after validation.
+Like `astro/loaders`, `astro/content/fields` runs in Node.js at build time. Its modules can use Node.js APIs, such as `node:fs` for resolving local images. Keeping these dependencies out of `astro:content` lets pages query collections on runtimes such as Cloudflare Workers and Deno.
 
 ### `image()`
 
-The `image` helper used to be a Zod schema factory. As a result, it worked only with Zod. Astro now exports an ordinary function from `astro/content/fields`.
-
-It becomes an ordinary function, exported from a new `astro/content/fields` entrypoint:
-
-```diff
-+ import { image } from 'astro/content/fields';
-
-- schema: ({ image }) => z.object({
-+ schema: z.object({
--   cover: image(),
-+   cover: z.string().transform((src) => image(src)),
-  });
-```
-
-Astro exports `image()` and the validator-agnostic `reference()` from `astro/content/fields`, a separate entry point from `astro:content`. This follows the pattern used by `astro/loaders`. The `image()` function accesses the filesystem, while `astro:content` must remain free of Node built-ins so it can run on Cloudflare and Deno. A continuous integration check enforces that boundary. Content configs run in Node.
-
-`image(src)` synchronously returns a marker object. Astro resolves `src` after validation and populates the image metadata:
+`image(src)` marks an image path for Astro to resolve after validation. For example, a Valibot schema can mark a cover image with a synchronous transform:
 
 ```ts
-type ContentImageField = {
-  src: string;
-} & Partial<Omit<ImageMetadata, 'src' | 'fsPath'>>;
+import { image } from 'astro/content/fields';
+import * as v from 'valibot';
+
+const schema = v.object({
+  cover: v.pipe(v.string(), v.transform((src) => image(src))),
+});
 ```
 
-For example, after resolution, Astro can produce this value for a 1200 × 800 PNG:
+Although `image()` has the return type `ImageMetadata`, the validator only receives a marker. You can read the dimensions and format from the queried entry. For example, `post.data.cover` for a 1200 × 800 PNG might look like this in development:
 
 ```ts
 {
@@ -206,12 +184,6 @@ For example, after resolution, Astro can produce this value for a 1200 × 800 PN
   height: 800,
   format: 'png',
 }
-```
-
-The exact `src` depends on Vite and the build mode. Astro keeps the top-level `src` marker until read time, when it replaces the marker with resolved image metadata:
-
-```ts
-cover: z.string().transform((src) => image(src)),
 ```
 
 Astro resolves the image while syncing content:
@@ -229,54 +201,30 @@ At this point, `src` is not final. It is a `/@fs/...` URL in development and a h
 
 ### `reference()`
 
-Astro exports the validator-agnostic `reference()` from `astro/content/fields`. It takes a collection and lookup value, then returns the normalized reference itself, so it can be called from inside a schema transform:
-
-```diff
-  schema: z.object({
--   author: reference('authors'),
-+   author: z.string().transform((id) => reference('authors', id)),
-  });
-```
-
-```ts
-export function reference<C extends CollectionKey | (string & {})>(
-  collection: C,
-  lookup: string | number | { collection: C; id: string } | { collection: C; slug: string },
-): ReferenceDataEntry<C>;
-```
-
-The `reference(collection)` schema factory remains available from `astro:content` for compatibility. It is deprecated and removed in Astro 8. The two-argument `reference(collection, lookup)` form lives in `astro/content/fields`, not `astro:content`.
-
-The lookup accepts an entry identifier as a string or number, or a reference object with an `id` or `slug`. The helper normalizes these values into a reference object. It does not check whether the target exists.
-
-After all loaders finish, Astro checks that each referenced entry exists in the content store.
-
-The single-argument form still returns a Zod schema, is routed through the same resolution (reporting failures as validation issues, so they are collected alongside the schema's others), and is removed in Astro 8.
+Call `reference(collection, lookup)` in a schema transform. The accepted lookup values and the way you query references stay the same. For example, you can still use `getEntry(post.data.author)` to look up the author of a [blog post](#example). Astro checks that referenced entries exist after all loaders finish.
 
 ### JSON Schema for data collections
 
-Astro generates a `.schema.json` file for each data collection to provide editor completion and validation. Astro previously generated the file with `z.toJSONSchema()`. It now uses [Standard JSON Schema](https://standardschema.dev/json-schema), detected at runtime through `~standard.jsonSchema.input`.
+If you use `astro/zod`, you don't need to change your editor configuration. `astro sync` still generates `.astro/collections/<name>.schema.json` for completion and validation. For the `file()` loader, this file references a sibling `<name>.entry.json` that describes a single entry.
 
-Astro uses `libraryOptions`, the spec's mechanism for vendor-specific parameters, to normalize two behaviors across validators. These behaviors match Astro's defaults elsewhere:
+Astro uses the [Standard JSON Schema](https://standardschema.dev/json-schema) method `schema['~standard'].jsonSchema.input()` instead of `z.toJSONSchema()` to describe data before any transforms run. If the schema lacks this method, Astro logs a warning naming the collection and skips the file. Entry validation and TypeScript inference still work. For editor support in the [Valibot example](#example), wrap `v.object(...)` in [`toStandardJsonSchema()`](https://standardschema.dev/json-schema#valibot) from `@valibot/to-json-schema`.
 
-- A type with no JSON representation degrades to `{}` instead of aborting conversion. This preserves the collection's `.schema.json` when one field has no JSON representation.
-- A date is described as the ISO string a data file actually holds.
-
-Zod, Valibot, and ArkType provide entries. Astro converts schemas from other validators with their own defaults. If a validator does not implement the spec, Astro skips the file and logs the collection name. The rest of the collection continues to work.
+The converter accepts an optional `libraryOptions` field defined by [`StandardJSONSchemaV1.Options`](https://standardschema.dev/json-schema#the-interface). Astro supplies settings for Zod, Valibot, and ArkType to preserve the existing editor behavior: dates appear as strings, and a field without a JSON representation doesn't prevent validation of other fields. Other converters use their defaults.
 
 ### Type inference
 
-`astro sync` used to resolve each collection's schema and write its resulting type into `.astro/content.d.ts`. This worked only for Zod schemas. The generated file now points to the config, and TypeScript infers the types from it:
+`astro sync` generates `.astro/content.d.ts` so TypeScript can infer entry data from each validator's Standard Schema output type. For example, a project with build-time collections in `src/content.config.ts` and live collections in `src/live.config.ts` gets these declarations:
 
 ```ts
 declare module 'astro:content' {
-  export type ContentConfig = typeof import('../src/content.config.js');
-  export type LiveContentConfig = typeof import('../src/live.config.js');
+  export type ContentConfig = typeof import("../src/content.config.js");
+  export type LiveContentConfig = typeof import("../src/live.config.js");
 
-  export interface DataMap {
-    blog: InferCollectionData<ContentConfig, 'blog'>;
-    authors: InferCollectionData<ContentConfig, 'authors'>;
+  interface InferredDataMap {
+    "authors": InferCollectionData<ContentConfig, "authors">;
+    "blog": InferCollectionData<ContentConfig, "blog">;
   }
+  export interface DataMap extends InferredDataMap {}
 
   export interface LiveDataMap extends InferLiveData<LiveContentConfig> {}
 }
@@ -284,7 +232,7 @@ declare module 'astro:content' {
 
 `DataMap` maps each collection name to the type of its entry's `data`. The other types in `astro:content` derive from `DataMap`. Entry types therefore stay accurate as users edit schemas instead of reflecting only the last sync.
 
-Astro writes each collection name on a separate line instead of inferring the whole map. This distinction prevents a type cycle. The content config calls `reference()`, whose type depends on `keyof DataMap`. Inferring the entire `DataMap` would make the config's type depend on itself and cause every collection to resolve to `any`. Writing the collection names explicitly breaks the cycle. Astro also exports `InferData<TConfig>`, which infers the whole map for configs that do not call `reference()`.
+Astro lists each build-time collection by name so TypeScript knows `keyof DataMap` before it checks calls to `reference()` in `src/content.config.ts`. Inferring the entire map at once would create a circular dependency and cause every collection's data type to resolve to `any`.
 
 `DataMap` is an interface. Projects can augment it to provide a collection type manually or to describe a collection shipped by an integration that Astro cannot infer:
 
@@ -296,7 +244,21 @@ declare module 'astro:content' {
 }
 ```
 
+An integration can use `InferData<TConfig>` from `astro:content` to infer the data types of all its collections at once. In this example, `./collections.js` exports a `collections` object and never calls `reference()`, so inferring the whole map is safe:
+
+```ts
+import type { InferData } from 'astro:content';
+
+type IntegrationConfig = typeof import('./collections.js');
+
+declare module 'astro:content' {
+  interface DataMap extends InferData<IntegrationConfig> {}
+}
+```
+
 When `DataMap` is empty, as in a project that has not synced, it falls back to `Record<string, any>`. This prevents missing sync output from causing type errors throughout the project.
+
+A build-time collection without a collection or loader schema still has `any` as its data type. When a loader builds its schema in `createSchema()`, TypeScript cannot infer the type from `src/content.config.ts`. In this case, `astro sync` continues to write the types supplied by the loader to a separate file.
 
 Live collections use `LiveDataMap`, keyed by collection name and mapping to the types accepted or returned by each loader. A project declares only the parts it uses:
 
@@ -312,9 +274,7 @@ declare module 'astro:content' {
 - `entryFilter` and `collectionFilter` are the types accepted by `getLiveEntry()` and `getLiveCollection()`.
 - `error` is the type of error the loader can return.
 
-Astro does not read live collections at sync time, so it cannot write their names out as it does for `DataMap`. Inferring the whole `LiveDataMap` is safe because live configs do not reference it.
-
-As before, a collection with no schema has type `any`. A loader that builds its schema while loading through `createSchema()` has no schema in the config for TypeScript to infer. In this case, `astro sync` continues to generate its types in a separate file.
+Astro does not load `src/live.config.ts` during sync, so it cannot list live collection names. TypeScript can infer the whole `LiveDataMap` because the live collection configuration does not reference it.
 
 The following types remain exported until Astro 8, when Astro removes them:
 
@@ -348,11 +308,13 @@ Astro validates input with `await inputSchema['~standard'].validate(unparsedInpu
 
 Converting `FormData` into the value a schema expects requires knowing the schema's shape. For example, the parser might convert `age=25` to `{ age: 25 }`, a checkbox to a boolean, or dotted keys to nested objects. Standard Schema covers validation but does not provide a portable way to inspect a schema. Astro's current implementation walks the Zod abstract syntax tree, so it cannot support other validators.
 
-Users have also found this option too opinionated. Astro defines the coercion rules, and users cannot change them when a form needs different behavior.
+For actions with `accept: 'form'`, Astro deprecates `input`. Omit it to receive the original `FormData` in the handler. You can read fields with `formData.get()` and `formData.getAll()`, or use a parser if you want automatic conversion.
 
-Astro deprecates `input` on form actions rather than generalizing it. Users parse `FormData` in the handler with [`@standard-community/standard-form`](https://github.com/standard-community/standard-form). The package supports the user's validator and leaves coercion and error reporting under their control. It selects a handler by `~standard.vendor` and imports that handler lazily, so projects install only the validators they use. Zod support is built in, and `loadVendor()` registers or overrides other handlers. Handlers can throw the exported `ActionInputError` with the parser's issues, preserving the structured input-error response clients recognize through `isInputError()`.
+The optional community package [`@standard-community/standard-form`](https://github.com/standard-community/standard-form) provides `parseFormData()`, which converts fields according to your schema and validates the result. It includes adapters for Zod 4, Valibot, and ArkType. You can register or override an adapter with `loadVendor()`.
 
-During the deprecation window, Astro routes its own form handling through the same package so both paths behave consistently. A form action with a non-Zod `input` throws `ActionsInvalidInputSchemaError`. The error names the vendor and directs users to parse input in the handler. Astro removes form action `input` in Astro 8.
+To use `parseFormData()` in your handler, install the package directly with `npm install @standard-community/standard-form`. Astro uses it internally for the deprecated Zod `input` option, but does not re-export it or require it as a peer dependency. A direct dependency lets you update the parser and its validator adapters independently of Astro.
+
+If you pass a non-Zod schema to `input` on a form action, Astro throws `ActionsInvalidInputSchemaError`. The error names the validator and directs you to parse the form in the handler.
 
 Two additional details affect `defineAction`:
 
@@ -363,7 +325,7 @@ Two additional details affect `defineAction`:
 
 `ActionInputError#fields` is built from Standard Schema issues. It supports both path segment shapes allowed by the spec: a key or a `{ key }` object. The `#issues` property remains typed as `z.$ZodIssue[]` because changing it would break users who read `issue.code`. Astro maps non-Zod issues to that shape with `code: 'custom'`, Zod's code for issues that do not come from a built-in check. In Astro 8, the property changes to `StandardSchemaV1.Issue[]`.
 
-`ActionInputError` is exported from `astro:actions` so form handlers can use it when they parse `FormData` themselves. It accepts Standard Schema issues and keeps the resulting error recognizable as an input error on the client.
+Form handlers can throw `new ActionInputError(result.issues)` with Standard Schema issues, as in the [form example](#example). Import `ActionInputError` from `astro:actions`. Clients can still use `isInputError()` to recognize these errors.
 
 ## `astro/zod`
 
@@ -388,9 +350,9 @@ The implementation pull request covers these tests:
 
 # Drawbacks
 
-- **More deprecated APIs.** Astro deprecates the content schema context callback, `reference(collection)`, form `input`, `astro:schema`, and five content types at the same time. Users who prefer Zod receive multiple deprecation warnings and must manage them until Astro 8.
+- **More deprecated APIs.** Even projects that keep using Zod might need to migrate collection schemas, content types, and form actions before upgrading to Astro 8.
 - **More verbose `image()` and `reference()` calls.** `z.string().transform((src) => image(src))` is longer than `image()`, and the wrapper adds code that the old API hid.
-- **Form parsing moves to a community package.** Users who prefer the existing `input` option must parse `FormData` in the handler with a package Astro does not own. This reduces convenience but gives users control over coercion and error reporting.
+- **Form handlers require more code.** Users who rely on automatic field conversion must choose a parser or implement their own conversion rules.
 - **Image metadata is not available during validation.** Astro resolves image markers after schema validation. This matches the existing behavior.
 - **Validator support remains bounded by ecosystem capabilities.** Astro supports validators that implement Standard Schema and provide the capabilities needed by a feature. Standard JSON Schema remains optional. Astro generates collection schema files only when a validator implements that capability.
 - **Some errors have less detail.** Astro's collection errors previously used Zod issue codes. Standard Schema guarantees only `message` and `path`, so errors from non-Zod validators contain less structure.
@@ -406,25 +368,24 @@ The implementation pull request covers these tests:
 
 **Ship a first-party `FormData` parser.** Astro could generalize coercion by inspecting each validator through a vendor-specific API. This creates the same per-vendor maintenance burden for a feature users already find too opinionated. A general-purpose parser is also useful outside Astro, which supports providing it as a community package instead.
 
-**Infer the whole `DataMap`.** This produces simpler generated output, but makes the content config's type depend on itself when a schema calls `reference()`. Every collection then silently becomes `any`. Astro exports `InferData<TConfig>` for configs where whole-map inference is safe.
+**Infer the whole `DataMap`.** This simplifies the generated types but introduces a [circular dependency](#type-inference) when a schema calls `reference()`.
 
 **Do nothing.** Astro remains tied to Zod's release cadence, and users continue to bundle a validator they might not want. The two most-requested discussions on this subject, [1272](https://github.com/withastro/roadmap/discussions/1272) and [1116](https://github.com/withastro/roadmap/discussions/1116), remain unresolved.
 
 # Adoption strategy
 
-This ships in an Astro 7.x minor release. Existing behavior remains compatible.
+This proposal ships in an Astro 7.x minor release without an experimental flag. Existing Zod schemas continue to work. You can switch validators one collection or JSON action at a time.
 
-- Existing Zod schemas continue to work during the deprecation window.
-- The deprecated content schema context callback, `reference(collection)`, form `input`, `astro:schema`, and content types continue to work. Astro routes them through the new implementations to maintain one behavior path.
-- Users can adopt the new APIs at any time before Astro 8.
+An experimental flag in `astro.config.mjs` cannot change package exports such as `astro/content/fields` or the TypeScript declarations that Astro ships for `defineCollection()` and `defineAction()`. If only the runtime checked the flag, TypeScript would accept a Valibot schema that Astro rejects when it loads the action. Keeping the types and runtime behavior in sync would require separate experimental entry points and declarations for applications and integrations.
 
-Astro removes the deprecated APIs in **Astro 8**, providing a full major release for migration. Most changes are mechanical and can be automated with a codemod:
+The deprecated APIs remain available in Astro 7.x. Astro removes them in **Astro 8**. A codemod can handle common migrations:
 
-- Replace `image()` with `z.string().transform((src) => image(src))`. Replace `reference('x')` with `z.string().transform((id) => reference('x', id))`.
-- Replace `schema: ({ image }) => schema` with a static schema and import `image()` from `astro/content/fields`.
-- Replace `InferEntrySchema<C>` with `CollectionEntry<C>['data']`, and replace `DataEntryMap` with `DataMap`.
+- **Images.** Pass the schema directly to `defineCollection()` instead of using the `({ image }) => ...` callback. Import `image` from `astro/content/fields` and replace `image()` with `z.string().transform((src) => image(src))`.
+- **References.** `reference(collection)` from `astro:content` still returns a Zod schema and reports invalid lookups alongside other validation issues. Move the import to `astro/content/fields`. For string IDs, replace `reference('authors')` with `z.string().transform((id) => reference('authors', id))`.
+- **Content types.** Use the [replacement types](#type-inference), such as `CollectionEntry<C>['data']` for `InferEntrySchema<C>`.
+- **Zod imports.** If you import `z` from `astro:schema` or `astro:content`, use `astro/zod` instead.
 
-Form action `input` requires a manual migration. The handler must parse the form and decide how to handle validation issues. This change has the longest deprecation period and the most detailed documentation.
+Form action `input` requires a manual migration. The handler must parse the form and decide how to handle validation issues.
 
 **Ecosystem impact.** Integrations that provide collections or loaders are most affected. Loader `schema` types widen from Zod to Standard Schema, which remains source-compatible with existing Zod loaders. Integrations that augment `DataEntryMap` should switch to `DataMap`. Integrations can continue to use `astro/zod`.
 
